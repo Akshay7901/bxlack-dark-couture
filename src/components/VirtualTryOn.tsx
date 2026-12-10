@@ -2,31 +2,33 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Camera, Loader2, Minus, Plus, ScanFace, SwitchCamera, X } from "lucide-react";
 import type { NormalizedLandmark, PoseLandmarker } from "@mediapipe/tasks-vision";
-import { trimmedImage } from "@/lib/trimImage";
+import {
+  POSE_MODEL_URL,
+  loadVision,
+  prepareGarment,
+  type PreparedGarment,
+} from "@/lib/garmentCutout";
 import type { TryOnGarment } from "@/lib/tryon";
 
 /**
  * Live virtual try-on. The shopper's camera feed is shown on a canvas and a
  * body tracker (MediaPipe Pose, running on the device) finds their shoulders
- * and hips each frame; the garment cut-out is drawn over them, following
- * position, size and tilt. No frame leaves the browser.
+ * and hips each frame; only the garment (the model in the product photo is
+ * cut away, see garmentCutout) is drawn over them, following position, size
+ * and tilt. No frame leaves the browser.
  */
 
-// Keep in step with the @mediapipe/tasks-vision version in package.json.
-const VISION_VERSION = "1.2.3";
-const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VISION_VERSION}/wasm`;
-const MODEL_URL =
-  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
-
 /**
- * How each kind of garment sits on the tracked points. `width`: drawn width
- * as a multiple of the shoulder (or hip) span. `lift`: how far the top edge
- * of the image sits above that line, in spans: a collar rises above the
- * shoulder joints, a waistband above the hip joints.
+ * For garment images without a person in them (flat cut-outs): how the image
+ * sits on the tracked points. `width`: drawn width as a multiple of the
+ * shoulder (or hip) span. `lift`: how far the top edge of the image sits
+ * above that line, in spans: a collar rises above the shoulder joints, a
+ * waistband above the hip joints. Photos of a model need neither: the
+ * model's own shoulders/hips are lined up with the shopper's.
  */
 const FIT = {
   top: { a: 11, b: 12, width: 2.15, lift: 0.18 },
-  bottom: { a: 23, b: 24, width: 2.0, lift: 0.5 },
+  bottom: { a: 23, b: 24, width: 2.5, lift: 0.5 },
 } as const;
 
 const SMOOTH = 0.4; // 0..1, higher follows faster, lower is steadier
@@ -38,11 +40,10 @@ let landmarkerPromise: Promise<PoseLandmarker> | null = null;
 function loadLandmarker(): Promise<PoseLandmarker> {
   if (!landmarkerPromise) {
     landmarkerPromise = (async () => {
-      const { FilesetResolver, PoseLandmarker } = await import("@mediapipe/tasks-vision");
-      const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+      const { vision, fileset } = await loadVision();
       const make = (delegate: "GPU" | "CPU") =>
-        PoseLandmarker.createFromOptions(fileset, {
-          baseOptions: { modelAssetPath: MODEL_URL, delegate },
+        vision.PoseLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: POSE_MODEL_URL, delegate },
           runningMode: "VIDEO",
           numPoses: 1,
         });
@@ -58,20 +59,6 @@ function loadLandmarker(): Promise<PoseLandmarker> {
     });
   }
   return landmarkerPromise;
-}
-
-function loadGarment(url: string): Promise<HTMLImageElement> {
-  return trimmedImage(url).then(
-    (src) =>
-      new Promise((resolve, reject) => {
-        const img = new Image();
-        // Needed so the canvas stays readable for "Save photo".
-        img.crossOrigin = "anonymous";
-        img.onload = () => resolve(img);
-        img.onerror = () => reject(new Error("Could not load the garment image"));
-        img.src = src;
-      }),
-  );
 }
 
 type Phase = "intro" | "starting" | "live" | "error";
@@ -136,7 +123,7 @@ export function VirtualTryOn({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const landmarkerRef = useRef<PoseLandmarker | null>(null);
-  const garmentImgRef = useRef<HTMLImageElement | null>(null);
+  const garmentImgRef = useRef<PreparedGarment | null>(null);
   const facingRef = useRef<Facing>("user");
   const userScaleRef = useRef(1);
   const garmentRef = useRef(garment);
@@ -150,6 +137,8 @@ export function VirtualTryOn({
   const [userScale, setUserScale] = useState(1);
   const [flash, setFlash] = useState(false);
   const [mounted, setMounted] = useState(false);
+  const [preview, setPreview] = useState("");
+  const [garmentReady, setGarmentReady] = useState(false);
   useEffect(() => setMounted(true), []);
 
   const stopStream = useCallback(() => {
@@ -170,13 +159,17 @@ export function VirtualTryOn({
     };
   }, [onClose, stopStream]);
 
-  // The garment image, reloaded if the Studio preview changes it.
+  // The garment, cut out of its photo; redone if the Studio preview changes it.
   useEffect(() => {
     let alive = true;
     garmentImgRef.current = null;
-    loadGarment(garment.imageUrl)
-      .then((img) => {
-        if (alive) garmentImgRef.current = img;
+    setGarmentReady(false);
+    prepareGarment(garment.imageUrl, garment.kind)
+      .then((prepared) => {
+        if (!alive) return;
+        garmentImgRef.current = prepared;
+        setPreview(prepared.preview);
+        setGarmentReady(true);
       })
       .catch(() => {
         if (!alive) return;
@@ -186,7 +179,7 @@ export function VirtualTryOn({
     return () => {
       alive = false;
     };
-  }, [garment.imageUrl]);
+  }, [garment.imageUrl, garment.kind]);
 
   const start = useCallback(
     async (facing: Facing) => {
@@ -302,9 +295,7 @@ export function VirtualTryOn({
         s.angle += (fit.angle - s.angle) * SMOOTH;
       }
 
-      const f = FIT[g.kind];
-      const dw = s.span * f.width * g.scale * userScaleRef.current;
-      const dh = (dw * img.naturalHeight) / img.naturalWidth;
+      const size = g.scale * userScaleRef.current;
       ctx.save();
       ctx.translate(s.x, s.y);
       ctx.rotate(s.angle);
@@ -312,7 +303,21 @@ export function VirtualTryOn({
       ctx.shadowColor = "rgba(0,0,0,0.35)";
       ctx.shadowBlur = s.span * 0.08;
       ctx.shadowOffsetY = s.span * 0.03;
-      ctx.drawImage(img, -dw / 2, (g.offset - f.lift) * s.span, dw, dh);
+      if (img.anchor) {
+        // Line the model's shoulders (or hips) in the photo up with the shopper's.
+        const { a, b } = img.anchor;
+        const mSpan = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+        const k = (s.span / mSpan) * size;
+        ctx.translate(0, g.offset * s.span);
+        ctx.rotate(-Math.atan2(b.y - a.y, b.x - a.x));
+        ctx.scale(k, k);
+        ctx.drawImage(img.source, -(a.x + b.x) / 2, -(a.y + b.y) / 2, img.width, img.height);
+      } else {
+        const f = FIT[g.kind];
+        const dw = s.span * f.width * size;
+        const dh = (dw * img.height) / img.width;
+        ctx.drawImage(img.source, -dw / 2, (g.offset - f.lift) * s.span, dw, dh);
+      }
       ctx.restore();
     };
     raf = requestAnimationFrame(loop);
@@ -414,11 +419,11 @@ export function VirtualTryOn({
               <div className="relative flex h-40 w-40 items-center justify-center">
                 <span className="absolute inset-0 rounded-full border border-white/10" />
                 <span className="absolute inset-4 rounded-full border border-dashed border-white/15" />
-                <img
-                  src={garment.imageUrl}
-                  alt=""
-                  className="relative max-h-28 max-w-28 object-contain"
-                />
+                {preview ? (
+                  <img src={preview} alt="" className="relative max-h-28 max-w-28 object-contain" />
+                ) : (
+                  <Loader2 size={18} className="relative animate-spin text-white/40" />
+                )}
               </div>
               <h2 className="mt-6 font-display text-2xl uppercase tracking-[-0.01em]">
                 See it on you
@@ -443,7 +448,7 @@ export function VirtualTryOn({
           </div>
         ) : null}
 
-        {phase === "starting" || (phase === "live" && !ready) ? (
+        {phase === "starting" || (phase === "live" && !(ready && garmentReady)) ? (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <p className="flex items-center gap-2.5 rounded-full bg-black/60 px-4 py-2.5 font-mono text-[10px] uppercase tracking-[0.26em] text-white/80 backdrop-blur">
               <Loader2 size={13} className="animate-spin" />
@@ -452,7 +457,7 @@ export function VirtualTryOn({
           </div>
         ) : null}
 
-        {phase === "live" && ready && !tracking ? (
+        {phase === "live" && ready && garmentReady && !tracking ? (
           <div className="pointer-events-none absolute inset-x-0 top-5 flex justify-center px-5">
             <p className="flex items-center gap-2.5 rounded-full bg-black/65 px-4 py-2.5 text-center font-mono text-[10px] uppercase tracking-[0.2em] text-white/85 backdrop-blur">
               <ScanFace size={14} className="shrink-0" /> {hint}
@@ -515,7 +520,7 @@ export function VirtualTryOn({
             <button
               type="button"
               onClick={savePhoto}
-              disabled={!ready}
+              disabled={!ready || !garmentReady}
               aria-label="Save a photo"
               className="flex h-14 w-14 items-center justify-center rounded-full border-2 border-white disabled:opacity-40"
             >

@@ -20,6 +20,7 @@ import {
   type TryOnItem,
   type TryOnSettings,
 } from "@/lib/tryon";
+import { prepareGarment, type PreparedGarment } from "@/lib/garmentCutout";
 
 const VirtualTryOn = lazy(() =>
   import("@/components/VirtualTryOn").then((m) => ({ default: m.VirtualTryOn })),
@@ -152,9 +153,10 @@ export function AdminTryOn() {
           <div className="border border-black/12 bg-neutral-50 p-5 text-[13px] leading-relaxed text-neutral-600">
             <p className="font-semibold text-neutral-900">What image to use</p>
             <p className="mt-1">
-              A front view of the garment on its own, background removed (PNG or WebP), laid flat or
-              on an invisible mannequin, with no model, hanger or shadow. Crop close; empty space is
-              trimmed automatically. Use
+              Your product photo works: the model is removed automatically and only the clothes are
+              shown on the shopper (when the photo shows a full outfit, only this product is kept).
+              For the cleanest result, use a front-facing photo with the arms down at the sides, or
+              upload a garment-only cut-out with the background removed. Use
               <span className="font-semibold"> Test with camera</span> to check the fit, then adjust
               size and position.
             </p>
@@ -239,6 +241,24 @@ function ProductRow({
     };
   }, [preview]);
 
+  // What shoppers will actually see: the clothes cut out of the photo.
+  const kind = item?.kind ?? "top";
+  const [prepared, setPrepared] = useState<PreparedGarment | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    setPrepared(null);
+    if (!preview) return;
+    setPreparing(true);
+    prepareGarment(preview, kind)
+      .then((p) => alive && setPrepared(p))
+      .catch(() => undefined)
+      .finally(() => alive && setPreparing(false));
+    return () => {
+      alive = false;
+    };
+  }, [preview, kind]);
+
   const upload = async (file: File | undefined) => {
     if (!file || !item) return;
     if (!file.type.startsWith("image/")) {
@@ -300,14 +320,18 @@ function ProductRow({
               className="relative flex aspect-square w-full items-center justify-center overflow-hidden bg-[repeating-conic-gradient(#e9e9e9_0%_25%,#fafafa_0%_50%)] bg-[length:16px_16px] text-neutral-500 hover:text-black"
             >
               {preview ? (
-                <img src={preview} alt="" className="h-full w-full object-contain p-2" />
+                <img
+                  src={prepared?.preview || preview}
+                  alt=""
+                  className={`h-full w-full object-contain p-2 transition-opacity ${preparing ? "opacity-40" : ""}`}
+                />
               ) : (
                 <span className="flex flex-col items-center gap-2 font-mono text-[10px] uppercase tracking-[0.2em]">
                   <ImagePlus size={20} /> Upload
                 </span>
               )}
-              {uploading ? (
-                <span className="absolute inset-0 flex items-center justify-center bg-white/70">
+              {uploading || preparing ? (
+                <span className="absolute inset-0 flex items-center justify-center bg-white/40">
                   <Loader2 size={18} className="animate-spin" />
                 </span>
               ) : null}
@@ -343,9 +367,9 @@ function ProductRow({
             <p className="text-[12px] text-neutral-500">
               {item.image
                 ? "Using the uploaded cut-out."
-                : "Using the product photo. Upload a cut-out if it has a background or shows a model."}
+                : "Using the product photo, with the model removed (preview on the left)."}
             </p>
-            {transparent === false ? (
+            {transparent === false && prepared && !prepared.anchor ? (
               <p className="flex items-start gap-2 border border-amber-500/30 bg-amber-50 p-3 text-[12px] leading-snug text-amber-900">
                 <AlertTriangle size={14} className="mt-0.5 shrink-0" />
                 This image has a solid background, so it will show as a box over the shopper. Upload
