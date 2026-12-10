@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Camera, Loader2, Minus, Plus, ScanFace, SwitchCamera, X } from "lucide-react";
-import type { NormalizedLandmark, PoseLandmarker } from "@mediapipe/tasks-vision";
+import type { ImageSegmenter, NormalizedLandmark, PoseLandmarker } from "@mediapipe/tasks-vision";
 import {
   POSE_MODEL_URL,
+  SEGMENT_MODEL_URL,
   loadVision,
   prepareGarment,
   type PreparedGarment,
@@ -75,6 +76,21 @@ function cameraError(e: unknown): string {
   return "The camera couldn't be started. Please try again.";
 }
 
+/** The next pair of points down the body: hips below the shoulders, knees below the hips. */
+const NEXT = { top: { a: 23, b: 24 }, bottom: { a: 25, b: 26 } } as const;
+
+type Fit = {
+  /** Midpoint of the shoulders (top) or hips (bottoms), on screen. */
+  x: number;
+  y: number;
+  /** Width between those two points. Shrinks when the shopper turns sideways. */
+  span: number;
+  /** Down the body to the next pair (hips or knees), or null when that pair isn't in view. */
+  len: number | null;
+  /** Tilt of the body. */
+  angle: number;
+};
+
 /** Where to draw the garment this frame, or null when the needed body points aren't in view. */
 function fitFrom(
   pose: NormalizedLandmark[] | null,
@@ -82,16 +98,18 @@ function fitFrom(
   W: number,
   H: number,
   mirror: boolean,
-): { x: number; y: number; span: number; angle: number } | null {
+): Fit | null {
   if (!pose) return null;
   const f = FIT[kind];
   const pa = pose[f.a];
   const pb = pose[f.b];
   if (!pa || !pb) return null;
-  const seen = (p: NormalizedLandmark) => (p.visibility ?? 1) > 0.5;
+  const seen = (p: NormalizedLandmark | undefined): p is NormalizedLandmark =>
+    !!p && (p.visibility ?? 1) > 0.5;
   if (!seen(pa) || !seen(pb)) return null;
-  const ax = (mirror ? 1 - pa.x : pa.x) * W;
-  const bx = (mirror ? 1 - pb.x : pb.x) * W;
+  const sx = (p: NormalizedLandmark) => (mirror ? 1 - p.x : p.x) * W;
+  const ax = sx(pa);
+  const bx = sx(pb);
   const ay = pa.y * H;
   const by = pb.y * H;
   let dx = bx - ax;
@@ -102,9 +120,90 @@ function fitFrom(
     dy = -dy;
   }
   const span = Math.hypot(dx, dy);
-  if (span < W * 0.04) return null;
-  return { x: (ax + bx) / 2, y: (ay + by) / 2, span, angle: Math.atan2(dy, dx) };
+  const x = (ax + bx) / 2;
+  const y = (ay + by) / 2;
+
+  const n = NEXT[kind];
+  const na = pose[n.a];
+  const nb = pose[n.b];
+  let len: number | null = null;
+  let angle = Math.atan2(dy, dx);
+  if (seen(na) && seen(nb)) {
+    const ex = (sx(na) + sx(nb)) / 2 - x;
+    const ey = ((na.y + nb.y) / 2) * H - y;
+    const l = Math.hypot(ex, ey);
+    if (l > H * 0.05 && ey > 0) {
+      len = l;
+      // The body's own up-down line stays steady when the shoulder line
+      // foreshortens as the shopper turns.
+      angle = Math.atan2(ey, ex) - Math.PI / 2;
+    }
+  }
+  if (span < W * 0.02 && !len) return null;
+  return { x, y, span, len, angle };
 }
+
+/**
+ * Whether the shopper has their back to the camera. The pose tracker can't
+ * tell (from behind it still labels the body as if facing front, nose and
+ * all), but the segmentation can: from behind, the head is hair with no face.
+ * Null when there's no clear head in view.
+ */
+function facingAway(
+  mask: { data: Uint8Array; w: number; h: number },
+  pose: NormalizedLandmark[],
+): boolean | null {
+  const l = pose[11];
+  const r = pose[12];
+  if (!l || !r) return null;
+  const span = Math.abs(l.x - r.x);
+  const sy = (l.y + r.y) / 2;
+  const cx = (l.x + r.x) / 2;
+  const reach = Math.max(span, 0.08);
+  // The head sits above the shoulders, within about a shoulder-width.
+  const x0 = Math.max(0, Math.floor((cx - reach * 0.6) * mask.w));
+  const x1 = Math.min(mask.w, Math.ceil((cx + reach * 0.6) * mask.w));
+  const y0 = Math.max(0, Math.floor((sy - reach * 1.4) * mask.h));
+  const y1 = Math.min(mask.h, Math.ceil(sy * mask.h));
+  let hair = 0;
+  let face = 0;
+  for (let y = y0; y < y1; y++)
+    for (let x = x0; x < x1; x++) {
+      const c = mask.data[y * mask.w + x];
+      if (c === 1) hair++;
+      else if (c === 3) face++;
+    }
+  if (hair + face < (x1 - x0) * (y1 - y0) * 0.03) return null;
+  return face < hair * 0.12;
+}
+
+/** Live clothing segmentation, used to tone down what the shopper is wearing. */
+let liveSegmenterPromise: Promise<ImageSegmenter> | null = null;
+function loadLiveSegmenter(): Promise<ImageSegmenter> {
+  if (!liveSegmenterPromise) {
+    liveSegmenterPromise = (async () => {
+      const { vision, fileset } = await loadVision();
+      const make = (delegate: "GPU" | "CPU") =>
+        vision.ImageSegmenter.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: SEGMENT_MODEL_URL, delegate },
+          runningMode: "VIDEO",
+          outputCategoryMask: true,
+          outputConfidenceMasks: false,
+        });
+      try {
+        return await make("GPU");
+      } catch {
+        return await make("CPU");
+      }
+    })();
+    liveSegmenterPromise.catch(() => {
+      liveSegmenterPromise = null;
+    });
+  }
+  return liveSegmenterPromise;
+}
+
+const CLOTHES = 4; // selfie_multiclass category
 
 export function VirtualTryOn({
   garment,
@@ -124,6 +223,8 @@ export function VirtualTryOn({
   const streamRef = useRef<MediaStream | null>(null);
   const landmarkerRef = useRef<PoseLandmarker | null>(null);
   const garmentImgRef = useRef<PreparedGarment | null>(null);
+  const backImgRef = useRef<PreparedGarment | null>(null);
+  const segmenterRef = useRef<ImageSegmenter | null>(null);
   const facingRef = useRef<Facing>("user");
   const userScaleRef = useRef(1);
   const garmentRef = useRef(garment);
@@ -181,6 +282,22 @@ export function VirtualTryOn({
     };
   }, [garment.imageUrl, garment.kind]);
 
+  // The back view, for when the shopper turns around. Optional: the front stays if it fails.
+  useEffect(() => {
+    let alive = true;
+    backImgRef.current = null;
+    if (garment.backImageUrl)
+      prepareGarment(garment.backImageUrl, garment.kind)
+        .then((prepared) => {
+          // Only a cut-out that found the model's body can be lined up.
+          if (alive && prepared.anchor) backImgRef.current = prepared;
+        })
+        .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [garment.backImageUrl, garment.kind]);
+
   const start = useCallback(
     async (facing: Facing) => {
       setError("");
@@ -218,6 +335,10 @@ export function VirtualTryOn({
       try {
         landmarkerRef.current = await tracker;
         setReady(true);
+        // Optional extra: without it the shopper's own clothes just aren't toned down.
+        loadLiveSegmenter()
+          .then((seg) => (segmenterRef.current = seg))
+          .catch(() => undefined);
       } catch {
         setError("The fitting tool couldn't load. Check your connection and try again.");
         stopStream();
@@ -235,7 +356,98 @@ export function VirtualTryOn({
     let pose: NormalizedLandmark[] | null = null;
     let lostAt = performance.now();
     let shownTracking = true;
-    const s = { x: 0, y: 0, span: 0, angle: 0, init: false };
+    const s = { x: 0, y: 0, span: 0, len: 0, angle: 0, init: false };
+    /** Body length per unit of span, learned while both are in view, for when the hips leave the frame. */
+    let ratio = 0;
+    /** 0..1, how sure we are the shopper has turned away (switches with some hysteresis). */
+    let backScore = 0;
+    let showingBack = false;
+
+    // The shopper's own clothes, from live segmentation, at the mask's size.
+    let frame = 0;
+    let clothesMask: { data: Uint8Array; w: number; h: number } | null = null;
+    const maskCanvas = document.createElement("canvas");
+    const layer = document.createElement("canvas");
+    let maskPixels: ImageData | null = null;
+
+    /**
+     * Greys and darkens what the shopper is wearing around the garment (a
+     * green hoodie's sleeves and hood, say), so the piece reads as the outfit
+     * instead of sitting on top of a clash of colours. Only on the part of the
+     * body the garment is for: a top leaves trousers alone, and vice versa.
+     */
+    const toneDown = (
+      ctx: CanvasRenderingContext2D,
+      W: number,
+      H: number,
+      mirror: boolean,
+      kind: TryOnGarment["kind"],
+      p: NormalizedLandmark[] | null,
+    ) => {
+      if (!clothesMask || !p) return;
+      const { data, w, h } = clothesMask;
+      if (maskCanvas.width !== w || maskCanvas.height !== h) {
+        maskCanvas.width = layer.width = w;
+        maskCanvas.height = layer.height = h;
+        maskPixels = null;
+      }
+      const mctx = maskCanvas.getContext("2d");
+      const lctx = layer.getContext("2d");
+      if (!mctx || !lctx) return;
+      maskPixels ??= mctx.createImageData(w, h);
+      const px = maskPixels.data;
+
+      const vis = (i: number) => (p[i]?.visibility ?? 0) > 0.5;
+      const shoulderY = vis(11) && vis(12) ? (p[11].y + p[12].y) / 2 : null;
+      const hipY = vis(23) && vis(24) ? (p[23].y + p[24].y) / 2 : null;
+      const torso = shoulderY !== null && hipY !== null ? hipY - shoulderY : 0.25;
+      // Rows (0..1 of the frame) to tone down.
+      let from = 0;
+      let to = 1;
+      if (kind === "top") to = hipY !== null ? hipY + torso * 0.3 : 1;
+      else from = hipY !== null ? hipY - torso * 0.25 : shoulderY !== null ? shoulderY + torso : 0;
+      // Above the shoulders (a hood) down to `to`, and no further out to the
+      // sides than arms reach: the segmenter sometimes calls a plain wall "clothes".
+      if (kind === "top" && shoulderY !== null) from = Math.max(0, shoulderY - torso * 0.6);
+      const r0 = Math.max(0, Math.floor(from * h));
+      const r1 = Math.min(h, Math.ceil(to * h));
+      const ref = kind === "top" ? [11, 12] : [23, 24];
+      let c0 = 0;
+      let c1 = w;
+      if (vis(ref[0]) && vis(ref[1])) {
+        const cx = (p[ref[0]].x + p[ref[1]].x) / 2;
+        const half = Math.max(Math.abs(p[ref[0]].x - p[ref[1]].x) * 1.4, torso * 0.9);
+        c0 = Math.max(0, Math.floor((cx - half) * w));
+        c1 = Math.min(w, Math.ceil((cx + half) * w));
+      }
+      for (let y = 0; y < h; y++) {
+        const inRows = y >= r0 && y < r1;
+        for (let x = 0, i = y * w; x < w; x++, i++)
+          px[i * 4 + 3] = inRows && x >= c0 && x < c1 && data[i] === CLOTHES ? 255 : 0;
+      }
+      mctx.putImageData(maskPixels, 0, 0);
+
+      const paint = (color: string, op: GlobalCompositeOperation, alpha: number) => {
+        lctx.globalCompositeOperation = "source-over";
+        lctx.clearRect(0, 0, w, h);
+        lctx.drawImage(maskCanvas, 0, 0);
+        lctx.globalCompositeOperation = "source-in";
+        lctx.fillStyle = color;
+        lctx.fillRect(0, 0, w, h);
+        ctx.save();
+        if (mirror) {
+          ctx.translate(W, 0);
+          ctx.scale(-1, 1);
+        }
+        ctx.globalCompositeOperation = op;
+        ctx.globalAlpha = alpha;
+        ctx.filter = `blur(${Math.max(1, W / 400)}px)`;
+        ctx.drawImage(layer, 0, 0, W, H);
+        ctx.restore();
+      };
+      paint("#808080", "saturation", 1); // drop the colour
+      paint("#3a3a3a", "multiply", 0.9); // and darken it, keeping folds and shading
+    };
 
     const loop = () => {
       raf = requestAnimationFrame(loop);
@@ -269,11 +481,24 @@ export function VirtualTryOn({
         } catch {
           pose = null;
         }
+        // Segmentation every other frame is plenty for the toned-down clothes.
+        const seg = segmenterRef.current;
+        if (seg && frame++ % 2 === 0) {
+          try {
+            const res = seg.segmentForVideo(v, performance.now());
+            const m = res.categoryMask;
+            if (m) clothesMask = { data: m.getAsUint8Array().slice(), w: m.width, h: m.height };
+            res.close?.();
+          } catch {
+            clothesMask = null;
+          }
+        }
       }
 
       const g = garmentRef.current;
       const fit = fitFrom(pose, g.kind, W, H, mirror);
       const now = performance.now();
+      if (fit) toneDown(ctx, W, H, mirror, g.kind, pose);
       if (!fit) {
         s.init = false;
         if (shownTracking && now - lostAt > LOST_HINT_MS) {
@@ -287,36 +512,56 @@ export function VirtualTryOn({
         shownTracking = true;
         setTracking(true);
       }
-      if (!s.init) Object.assign(s, fit, { init: true });
+      // Body length: measured, or (hips out of frame) estimated from the shoulders.
+      if (fit.len && fit.span > 0)
+        ratio = ratio ? ratio + (fit.len / fit.span - ratio) * 0.1 : fit.len / fit.span;
+      const len = fit.len ?? (ratio ? fit.span * ratio : 0);
+      if (!s.init) Object.assign(s, fit, { len, init: true });
       else {
         s.x += (fit.x - s.x) * SMOOTH;
         s.y += (fit.y - s.y) * SMOOTH;
         s.span += (fit.span - s.span) * SMOOTH;
+        s.len += (len - s.len) * SMOOTH;
         s.angle += (fit.angle - s.angle) * SMOOTH;
       }
+      const away = clothesMask && pose ? facingAway(clothesMask, pose) : null;
+      if (away !== null) backScore += ((away ? 1 : 0) - backScore) * 0.25;
+      if (!showingBack && backScore > 0.7) showingBack = true;
+      else if (showingBack && backScore < 0.3) showingBack = false;
+      const art = (showingBack && backImgRef.current) || img;
 
       const size = g.scale * userScaleRef.current;
+      // Offsets are in spans (shoulder or hip width facing the camera); derive
+      // that from body length when known, which doesn't shrink as they turn.
+      const unit = s.len ? s.len / (g.kind === "top" ? 1.4 : 2.4) : s.span;
       ctx.save();
       ctx.translate(s.x, s.y);
       ctx.rotate(s.angle);
       // A soft shadow so the piece sits on the body rather than floating over it.
       ctx.shadowColor = "rgba(0,0,0,0.35)";
-      ctx.shadowBlur = s.span * 0.08;
-      ctx.shadowOffsetY = s.span * 0.03;
-      if (img.anchor) {
+      ctx.shadowBlur = unit * 0.08;
+      ctx.shadowOffsetY = unit * 0.03;
+      if (art.anchor) {
         // Line the model's shoulders (or hips) in the photo up with the shopper's.
-        const { a, b } = img.anchor;
+        const { a, b } = art.anchor;
         const mSpan = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-        const k = (s.span / mSpan) * size;
-        ctx.translate(0, g.offset * s.span);
+        let kx = s.span / mSpan;
+        let ky = kx;
+        if (art.length && s.len) {
+          // Height from body length; width from shoulder span, which narrows
+          // naturally as they turn, but never so far the piece becomes a sliver.
+          ky = s.len / art.length;
+          kx = Math.min(ky * 1.3, Math.max(ky * 0.45, kx));
+        }
+        ctx.translate(0, g.offset * unit);
         ctx.rotate(-Math.atan2(b.y - a.y, b.x - a.x));
-        ctx.scale(k, k);
-        ctx.drawImage(img.source, -(a.x + b.x) / 2, -(a.y + b.y) / 2, img.width, img.height);
+        ctx.scale(kx * size, ky * size);
+        ctx.drawImage(art.source, -(a.x + b.x) / 2, -(a.y + b.y) / 2, art.width, art.height);
       } else {
         const f = FIT[g.kind];
         const dw = s.span * f.width * size;
-        const dh = (dw * img.height) / img.width;
-        ctx.drawImage(img.source, -dw / 2, (g.offset - f.lift) * s.span, dw, dh);
+        const dh = (dw * art.height) / art.width;
+        ctx.drawImage(art.source, -dw / 2, (g.offset - f.lift) * s.span, dw, dh);
       }
       ctx.restore();
     };

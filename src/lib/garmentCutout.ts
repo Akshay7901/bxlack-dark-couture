@@ -20,7 +20,7 @@ const VISION_VERSION = "1.2.3";
 export const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VISION_VERSION}/wasm`;
 export const POSE_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
-const SEGMENT_MODEL_URL =
+export const SEGMENT_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite";
 
 /** selfie_multiclass categories. */
@@ -59,6 +59,13 @@ export type PreparedGarment = {
    * left then right as seen in the photo. Null for a photo without a person.
    */
   anchor: { a: Point; b: Point } | null;
+  /**
+   * The model's body length the garment covers, in `source` pixels: shoulders
+   * to hips for a top, hips to knees for bottoms. Lets the live view size the
+   * garment by height too, so it stays right when the shopper turns sideways
+   * (shoulders look narrower, the body doesn't get shorter). Null if unknown.
+   */
+  length: number | null;
   /** A small image of the result, for the intro screen. */
   preview: string;
 };
@@ -154,6 +161,7 @@ async function build(url: string, kind: TryOnKind): Promise<PreparedGarment> {
     width: img.naturalWidth,
     height: img.naturalHeight,
     anchor: null,
+    length: null,
     preview: url,
   });
 
@@ -411,5 +419,17 @@ async function build(url: string, kind: TryOnKind): Promise<PreparedGarment> {
     const [p, q] = pair[0].x <= pair[1].x ? [pair[0], pair[1]] : [pair[1], pair[0]];
     anchor = { a: { x: p.x - x0, y: p.y - y0 }, b: { x: q.x - x0, y: q.y - y0 } };
   }
-  return { source: cropped, width: cw, height: ch, anchor, preview: previewOf(cropped, cw, ch) };
+  const mid = (p: Point | null, q: Point | null) =>
+    p && q ? { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 } : null;
+  const from = kind === "top" ? mid(ls, rs) : mid(lh, rh);
+  const to = kind === "top" ? mid(lh, rh) : mid(lk, rk);
+  const length = from && to ? Math.hypot(to.x - from.x, to.y - from.y) : null;
+  return {
+    source: cropped,
+    width: cw,
+    height: ch,
+    anchor,
+    length: anchor && length && length > 4 ? length : null,
+    preview: previewOf(cropped, cw, ch),
+  };
 }

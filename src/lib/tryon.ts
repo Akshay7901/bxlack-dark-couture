@@ -119,14 +119,20 @@ export function useTryOnSettingsAdmin() {
 }
 
 /** What the product page needs to open try-on for one product: ready-to-draw image URL and fit. */
-export type TryOnGarment = Omit<TryOnItem, "image"> & { imageUrl: string };
+export type TryOnGarment = Omit<TryOnItem, "image"> & {
+  imageUrl: string;
+  /** The product's back photo, shown when the shopper turns away. Empty when there isn't one. */
+  backImageUrl: string;
+};
 
 export function garmentFor(item: TryOnItem, product: CatalogProductWithUrls): TryOnGarment | null {
   const imageUrl = item.image
     ? (publicStorageUrls([item.image])[item.image] ?? "")
     : (product.imageUrl ?? product.cardImageUrl ?? "");
   if (!imageUrl) return null;
-  return { kind: item.kind, scale: item.scale, offset: item.offset, imageUrl };
+  // An uploaded cut-out is a front view only; the product's back photo pairs with its front photo.
+  const backImageUrl = item.image ? "" : (product.backImageUrl ?? "");
+  return { kind: item.kind, scale: item.scale, offset: item.offset, imageUrl, backImageUrl };
 }
 
 /** For the product page: this product's try-on garment, or null when it doesn't offer try-on. */
