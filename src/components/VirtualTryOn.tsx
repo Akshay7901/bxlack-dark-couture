@@ -144,10 +144,38 @@ function fitFrom(
 }
 
 /**
- * Whether the shopper has their back to the camera. The pose tracker can't
- * tell (from behind it still labels the body as if facing front, nose and
- * all), but the segmentation can: from behind, the head is hair with no face.
- * Null when there's no clear head in view.
+ * Which way the body faces, from the left/right order of the shoulders (and
+ * hips): in the camera's own, unmirrored picture someone facing it has their
+ * left shoulder on the right; from behind, the tracker swaps the sides.
+ * Scaled by body length, which doesn't change as they turn: about +1 square
+ * to the camera, +0.3 side-on, -0.6 from behind. Null when not in view.
+ */
+function bodyFacing(pose: NormalizedLandmark[], W: number, len: number): number | null {
+  const seen = (i: number) => (pose[i]?.visibility ?? 0) > 0.5;
+  const sh = seen(11) && seen(12) ? (pose[11].x - pose[12].x) * W : null;
+  const hip = seen(23) && seen(24) ? (pose[23].x - pose[24].x) * W : null;
+  if (!len || (sh === null && hip === null)) return null;
+  // One pair out of view: shoulders are about 0.65 of the two together, hips 0.35.
+  const d = sh === null ? (hip ?? 0) * 2.8 : hip === null ? sh * 1.55 : sh + hip;
+  return d / len;
+}
+
+/**
+ * Back to the camera? The body's left/right order says so even while the
+ * shopper looks back over their shoulder at the screen (face in view). Side-on
+ * the order is unclear, and the face check decides.
+ */
+function turnedAway(facing: number | null, faceAway: boolean | null): boolean | null {
+  if (facing !== null && facing < -0.15) return true;
+  if (faceAway === true) return true;
+  if (facing !== null && facing > 0.15) return false;
+  return faceAway;
+}
+
+/**
+ * Whether the head shows a face, from the segmentation: from behind, the
+ * head is hair (or dark, read as background) with no face. True when no face
+ * is found, null when there's no clear head in view.
  */
 function facingAway(
   mask: SegMask,
@@ -423,6 +451,8 @@ export function VirtualTryOn({
 
     // The shopper's own clothes, from live segmentation, at the mask's size.
     let frame = 0;
+    /** Milliseconds one segmentation takes (smoothed); slow devices skip every other frame. */
+    let segCost = 0;
     let clothesMask: SegMask | null = null;
     const SEG_SIZE = 384;
     const segCanvas = document.createElement("canvas");
@@ -563,11 +593,13 @@ export function VirtualTryOn({
         } catch {
           pose = null;
         }
-        // Segmentation every other frame is plenty for the toned-down clothes.
+        // Every camera frame, so the toning keeps up with moving arms;
+        // every other frame where it's slow.
         const seg = segmenterRef.current;
         const sctx = segCanvas.getContext("2d");
         const square = pose ? personSquare(pose, W, H) : null;
-        if (seg && sctx && square && frame++ % 2 === 0) {
+        if (seg && sctx && square && frame++ % (segCost > 20 ? 2 : 1) === 0) {
+          const t0 = performance.now();
           try {
             // Segment a close crop of the person, not the whole wide frame.
             sctx.clearRect(0, 0, SEG_SIZE, SEG_SIZE);
@@ -601,6 +633,7 @@ export function VirtualTryOn({
           } catch {
             clothesMask = null;
           }
+          segCost += (performance.now() - t0 - segCost) * 0.2;
         } else if (!pose) clothesMask = null;
       }
 
@@ -621,8 +654,10 @@ export function VirtualTryOn({
         shownTracking = true;
         setTracking(true);
       }
-      // Body length: measured, or (hips out of frame) estimated from the shoulders.
-      if (fit.len && fit.span > 0)
+      const facing = pose ? bodyFacing(pose, W, fit.len ?? s.len) : null;
+      // Body length: measured, or (hips out of frame) estimated from the
+      // shoulders, by a ratio learned while square to the camera.
+      if (fit.len && fit.span > 0 && (facing === null || facing > 0.6))
         ratio = ratio ? ratio + (fit.len / fit.span - ratio) * 0.1 : fit.len / fit.span;
       const len = fit.len ?? (ratio ? fit.span * ratio : 0);
       if (!s.init) Object.assign(s, fit, { len, init: true });
@@ -633,7 +668,8 @@ export function VirtualTryOn({
         s.len += (len - s.len) * SMOOTH;
         s.angle += (fit.angle - s.angle) * SMOOTH;
       }
-      const away = clothesMask && pose ? facingAway(clothesMask, pose, W, H) : null;
+      const faceAway = clothesMask && pose ? facingAway(clothesMask, pose, W, H) : null;
+      const away = turnedAway(facing, faceAway);
       if (away !== null) backScore += ((away ? 1 : 0) - backScore) * 0.25;
       if (!showingBack && backScore > 0.7) showingBack = true;
       else if (showingBack && backScore < 0.3) showingBack = false;
@@ -660,7 +696,8 @@ export function VirtualTryOn({
           // Height from body length; width from shoulder span, which narrows
           // naturally as they turn, but never so far the piece becomes a sliver.
           ky = s.len / art.length;
-          kx = Math.min(ky * 1.3, Math.max(ky * 0.45, kx));
+          // Side-on, a body is still over half as wide as from the front.
+          kx = Math.min(ky * 1.3, Math.max(ky * 0.6, kx));
         }
         ctx.translate(0, g.offset * unit);
         ctx.rotate(-Math.atan2(b.y - a.y, b.x - a.x));
@@ -756,7 +793,7 @@ export function VirtualTryOn({
         />
         <canvas
           ref={canvasRef}
-          className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-500 ${
+          className={`absolute inset-0 h-full w-full object-contain transition-opacity duration-500 ${
             phase === "live" ? "opacity-100" : "opacity-0"
           }`}
         />
