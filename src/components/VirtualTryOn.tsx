@@ -150,21 +150,32 @@ function fitFrom(
  * Null when there's no clear head in view.
  */
 function facingAway(
-  mask: { data: Uint8Array; w: number; h: number },
+  mask: SegMask,
   pose: NormalizedLandmark[],
+  W: number,
+  H: number,
 ): boolean | null {
   const l = pose[11];
   const r = pose[12];
   if (!l || !r) return null;
-  const span = Math.abs(l.x - r.x);
+  // Shoulder width in frame-height units, so the head box is square on screen.
+  const span = (Math.abs(l.x - r.x) * W) / H;
   const sy = (l.y + r.y) / 2;
   const cx = (l.x + r.x) / 2;
   const reach = Math.max(span, 0.08);
   // The head sits above the shoulders, within about a shoulder-width.
-  const x0 = Math.max(0, Math.floor((cx - reach * 0.6) * mask.w));
-  const x1 = Math.min(mask.w, Math.ceil((cx + reach * 0.6) * mask.w));
-  const y0 = Math.max(0, Math.floor((sy - reach * 1.4) * mask.h));
-  const y1 = Math.min(mask.h, Math.ceil(sy * mask.h));
+  const top = sy - reach * 1.3;
+  const bottom = sy - reach * 0.15;
+  // Close to the camera the top of the head is often cut off; the part in
+  // view still tells, unless most of it is out of frame.
+  if (bottom - Math.max(0, top) < (bottom - top) * 0.35) return null;
+  const half = (reach * 0.55 * H) / W;
+  const x0 = Math.max(0, Math.floor(mask.toX(cx - half)));
+  const x1 = Math.min(mask.w, Math.ceil(mask.toX(cx + half)));
+  const y0 = Math.max(0, Math.floor(mask.toY(Math.max(0, top))));
+  const y1 = Math.min(mask.h, Math.ceil(mask.toY(bottom)));
+  if (x1 <= x0 || y1 <= y0) return null;
+  const area = (x1 - x0) * (y1 - y0);
   let hair = 0;
   let face = 0;
   for (let y = y0; y < y1; y++)
@@ -173,8 +184,50 @@ function facingAway(
       if (c === 1) hair++;
       else if (c === 3) face++;
     }
-  if (hair + face < (x1 - x0) * (y1 - y0) * 0.03) return null;
-  return face < hair * 0.12;
+  // A face in view (hood up or not) means facing the camera.
+  if (face > area * 0.02 && face >= hair * 0.12) return false;
+  if (hair > area * 0.03) return face < hair * 0.12;
+  // No face and little hair: the back of a head in dim light reads as
+  // background, or as clothes (a hood, dark hair). From the front, the face
+  // is always found, so no face means turned away.
+  return face < area * 0.005;
+}
+
+/**
+ * The live clothing mask. It's computed on a square crop around the shopper
+ * (the segmentation model is made for close-up selfies, so on a wide webcam
+ * frame with the person small in it, it finds almost nothing). `toX`/`toY`
+ * map a 0..1 frame position to mask pixels; `rect` is the crop in frame pixels.
+ */
+type SegMask = {
+  data: Uint8Array;
+  w: number;
+  h: number;
+  rect: { x: number; y: number; size: number };
+  toX: (fx: number) => number;
+  toY: (fy: number) => number;
+};
+
+/** A square around the person (frame pixels), with room for hair and hands. */
+function personSquare(pose: NormalizedLandmark[], W: number, H: number) {
+  let x0 = 1;
+  let x1 = 0;
+  let y0 = 1;
+  let y1 = 0;
+  for (const p of pose) {
+    if ((p.visibility ?? 1) < 0.3) continue;
+    x0 = Math.min(x0, p.x);
+    x1 = Math.max(x1, p.x);
+    y0 = Math.min(y0, p.y);
+    y1 = Math.max(y1, p.y);
+  }
+  if (x1 <= x0 || y1 <= y0) return null;
+  // Landmarks stop at the eyes and wrists: add the top of the head and some margin.
+  const nose = pose[0];
+  const sh = pose[11] && pose[12] ? (pose[11].y + pose[12].y) / 2 : null;
+  if (nose && sh !== null) y0 = Math.min(y0, nose.y - (sh - nose.y) * 1.1);
+  const side = Math.max((x1 - x0) * W, (y1 - y0) * H, H * 0.3) * 1.2;
+  return { x: ((x0 + x1) / 2) * W - side / 2, y: ((y0 + y1) / 2) * H - side / 2, size: side };
 }
 
 /** Live clothing segmentation, used to tone down what the shopper is wearing. */
@@ -307,8 +360,10 @@ export function VirtualTryOn({
         setPhase("error");
         return;
       }
-      // Fetch the tracker while the camera permission prompt is up.
+      // Fetch the tracker and the clothes detector while the camera permission prompt is up.
       const tracker = loadLandmarker();
+      // Optional: without it the shopper's own clothes just aren't toned down.
+      const segmenter = loadLiveSegmenter().catch(() => null);
       try {
         stopStream();
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -333,12 +388,15 @@ export function VirtualTryOn({
         return;
       }
       try {
-        landmarkerRef.current = await tracker;
+        const lm = await tracker;
+        void segmenter.then((seg) => {
+          if (seg) segmenterRef.current = seg;
+        });
+        // Give the clothes detector a moment, so the piece doesn't first
+        // appear over the shopper's own top; on a slow line it joins later.
+        await Promise.race([segmenter, new Promise((r) => window.setTimeout(r, 6000))]);
+        landmarkerRef.current = lm;
         setReady(true);
-        // Optional extra: without it the shopper's own clothes just aren't toned down.
-        loadLiveSegmenter()
-          .then((seg) => (segmenterRef.current = seg))
-          .catch(() => undefined);
       } catch {
         setError("The fitting tool couldn't load. Check your connection and try again.");
         stopStream();
@@ -365,7 +423,10 @@ export function VirtualTryOn({
 
     // The shopper's own clothes, from live segmentation, at the mask's size.
     let frame = 0;
-    let clothesMask: { data: Uint8Array; w: number; h: number } | null = null;
+    let clothesMask: SegMask | null = null;
+    const SEG_SIZE = 384;
+    const segCanvas = document.createElement("canvas");
+    segCanvas.width = segCanvas.height = SEG_SIZE;
     const maskCanvas = document.createElement("canvas");
     const layer = document.createElement("canvas");
     let maskPixels: ImageData | null = null;
@@ -385,7 +446,7 @@ export function VirtualTryOn({
       p: NormalizedLandmark[] | null,
     ) => {
       if (!clothesMask || !p) return;
-      const { data, w, h } = clothesMask;
+      const { data, w, h, toX, toY, rect } = clothesMask;
       if (maskCanvas.width !== w || maskCanvas.height !== h) {
         maskCanvas.width = layer.width = w;
         maskCanvas.height = layer.height = h;
@@ -409,21 +470,42 @@ export function VirtualTryOn({
       // Above the shoulders (a hood) down to `to`, and no further out to the
       // sides than arms reach: the segmenter sometimes calls a plain wall "clothes".
       if (kind === "top" && shoulderY !== null) from = Math.max(0, shoulderY - torso * 0.6);
-      const r0 = Math.max(0, Math.floor(from * h));
-      const r1 = Math.min(h, Math.ceil(to * h));
+      const r0 = Math.max(0, Math.floor(toY(from)));
+      const r1 = Math.min(h, Math.ceil(toY(to)));
       const ref = kind === "top" ? [11, 12] : [23, 24];
       let c0 = 0;
       let c1 = w;
       if (vis(ref[0]) && vis(ref[1])) {
         const cx = (p[ref[0]].x + p[ref[1]].x) / 2;
-        const half = Math.max(Math.abs(p[ref[0]].x - p[ref[1]].x) * 1.4, torso * 0.9);
-        c0 = Math.max(0, Math.floor((cx - half) * w));
-        c1 = Math.min(w, Math.ceil((cx + half) * w));
+        const half = Math.max(
+          Math.abs(p[ref[0]].x - p[ref[1]].x) * 1.4,
+          (torso * 0.9 * H) / W, // torso is in frame-height units
+        );
+        c0 = Math.max(0, Math.floor(toX(cx - half)));
+        c1 = Math.min(w, Math.ceil(toX(cx + half)));
+      }
+      // Never the head: from behind, or with dark hair, the segmenter can
+      // call it clothes. An oval around it (the tracker places the nose even
+      // from behind) keeps it out; a hood around the neck is below it.
+      let hx = 0;
+      let hy = 0;
+      let rx = 0;
+      let ry = 0;
+      if (kind === "top" && p[0] && vis(11) && vis(12)) {
+        const headHalf = Math.max(Math.abs(p[11].x - p[12].x) * 0.3, (torso * 0.22 * H) / W);
+        hx = toX(p[0].x);
+        hy = toY(p[0].y);
+        rx = ((headHalf * W) / rect.size) * w;
+        ry = rx * 1.35;
       }
       for (let y = 0; y < h; y++) {
         const inRows = y >= r0 && y < r1;
-        for (let x = 0, i = y * w; x < w; x++, i++)
-          px[i * 4 + 3] = inRows && x >= c0 && x < c1 && data[i] === CLOTHES ? 255 : 0;
+        const dy = ry ? (y - hy) / ry : 2;
+        for (let x = 0, i = y * w; x < w; x++, i++) {
+          const dx = rx ? (x - hx) / rx : 2;
+          px[i * 4 + 3] =
+            inRows && x >= c0 && x < c1 && data[i] === CLOTHES && dx * dx + dy * dy > 1 ? 255 : 0;
+        }
       }
       mctx.putImageData(maskPixels, 0, 0);
 
@@ -442,7 +524,7 @@ export function VirtualTryOn({
         ctx.globalCompositeOperation = op;
         ctx.globalAlpha = alpha;
         ctx.filter = `blur(${Math.max(1, W / 400)}px)`;
-        ctx.drawImage(layer, 0, 0, W, H);
+        ctx.drawImage(layer, rect.x, rect.y, rect.size, rect.size);
         ctx.restore();
       };
       paint("#808080", "saturation", 1); // drop the colour
@@ -483,16 +565,43 @@ export function VirtualTryOn({
         }
         // Segmentation every other frame is plenty for the toned-down clothes.
         const seg = segmenterRef.current;
-        if (seg && frame++ % 2 === 0) {
+        const sctx = segCanvas.getContext("2d");
+        const square = pose ? personSquare(pose, W, H) : null;
+        if (seg && sctx && square && frame++ % 2 === 0) {
           try {
-            const res = seg.segmentForVideo(v, performance.now());
+            // Segment a close crop of the person, not the whole wide frame.
+            sctx.clearRect(0, 0, SEG_SIZE, SEG_SIZE);
+            sctx.drawImage(
+              v,
+              square.x,
+              square.y,
+              square.size,
+              square.size,
+              0,
+              0,
+              SEG_SIZE,
+              SEG_SIZE,
+            );
+            const res = seg.segmentForVideo(segCanvas, performance.now());
             const m = res.categoryMask;
-            if (m) clothesMask = { data: m.getAsUint8Array().slice(), w: m.width, h: m.height };
+            if (m) {
+              const mw = m.width;
+              const mh = m.height;
+              const { x, y, size } = square;
+              clothesMask = {
+                data: m.getAsUint8Array().slice(),
+                w: mw,
+                h: mh,
+                rect: square,
+                toX: (fx) => ((fx * W - x) / size) * mw,
+                toY: (fy) => ((fy * H - y) / size) * mh,
+              };
+            }
             res.close?.();
           } catch {
             clothesMask = null;
           }
-        }
+        } else if (!pose) clothesMask = null;
       }
 
       const g = garmentRef.current;
@@ -524,7 +633,7 @@ export function VirtualTryOn({
         s.len += (len - s.len) * SMOOTH;
         s.angle += (fit.angle - s.angle) * SMOOTH;
       }
-      const away = clothesMask && pose ? facingAway(clothesMask, pose) : null;
+      const away = clothesMask && pose ? facingAway(clothesMask, pose, W, H) : null;
       if (away !== null) backScore += ((away ? 1 : 0) - backScore) * 0.25;
       if (!showingBack && backScore > 0.7) showingBack = true;
       else if (showingBack && backScore < 0.3) showingBack = false;
