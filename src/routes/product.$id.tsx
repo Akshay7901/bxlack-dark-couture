@@ -1,6 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { motion, AnimatePresence } from "framer-motion";
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback, lazy, Suspense } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AppShell } from "@/components/AppShell";
 import {
@@ -11,7 +11,8 @@ import {
 } from "@/lib/catalog";
 import { SITE_URL, jsonLd, seo } from "@/lib/seo";
 import { SilkBackdrop } from "@/components/SilkBackdrop";
-import { Plus, Minus, Heart } from "lucide-react";
+import { Plus, Minus, Heart, ScanFace } from "lucide-react";
+import { useTryOnGarment } from "@/lib/tryon";
 import { useWishlist } from "@/lib/wishlist";
 import { SignInPrompt } from "@/components/SignInPrompt";
 import { useCart } from "@/lib/cart";
@@ -19,6 +20,9 @@ import { SizeChartModal } from "@/components/SizeChartModal";
 import { sizesFor } from "@/lib/sizing";
 import { findCategory, useCategories } from "@/lib/categories";
 import { ImageZoomModal } from "@/components/ImageZoomModal";
+
+// Camera try-on code (and its body tracker) loads only when a shopper opens it.
+const VirtualTryOn = lazy(() => import("@/components/VirtualTryOn").then((m) => ({ default: m.VirtualTryOn })));
 
 export const Route = createFileRoute("/product/$id")({
   // Loaded only for the page's meta tags; a failed lookup falls back to generic tags.
@@ -215,6 +219,7 @@ function ProductPage() {
   const { has, toggle } = useWishlist();
   const { add } = useCart();
   const [signInOpen, setSignInOpen] = useState(false);
+  const [tryOnOpen, setTryOnOpen] = useState(false);
   const wishlisted = has(id);
 
   const { data, isLoading } = useQuery({
@@ -231,6 +236,9 @@ function ProductPage() {
     queryFn: () => fetchProductStock(rawProduct!.id),
     enabled: !!rawProduct,
   });
+  const tryOn = useTryOnGarment(rawProduct);
+  // Stable, so the try-on screen doesn't restart its camera on every re-render.
+  const closeTryOn = useCallback(() => setTryOnOpen(false), []);
 
   const { categories } = useCategories({ includeHidden: true });
   const sizeType = rawProduct ? findCategory(categories, rawProduct.category)?.size_type : undefined;
@@ -415,6 +423,17 @@ function ProductPage() {
                 <Heart size={13} className={wishlisted ? "fill-white" : ""} />
                 {wishlisted ? "Wishlisted" : "Add to Wishlist"}
               </button>
+
+              {tryOn ? (
+                <button
+                  onClick={() => setTryOnOpen(true)}
+                  data-cursor="Try"
+                  className="mt-3 flex w-full items-center justify-center gap-2 border border-white/25 py-[13px] font-mono text-[11px] uppercase tracking-[0.32em] text-white/60 transition-colors hover:border-white hover:text-white"
+                >
+                  <ScanFace size={14} />
+                  Try it on
+                </button>
+              ) : null}
             </div>
           </aside>
         </div>
@@ -422,6 +441,27 @@ function ProductPage() {
         <div className="h-20 md:hidden" />
       </section>
       <SignInPrompt open={signInOpen} onClose={() => setSignInOpen(false)} />
+      {tryOn && tryOnOpen ? (
+        <Suspense fallback={null}>
+          <VirtualTryOn
+            garment={tryOn}
+            productName={product.name}
+            onClose={closeTryOn}
+            addLabel={
+              stock[size] !== undefined && stock[size] <= 0 ? undefined : `Add to cart · ${size}`
+            }
+            onAddToCart={
+              stock[size] !== undefined && stock[size] <= 0
+                ? undefined
+                : () => {
+                    add(id, size);
+                    setTryOnOpen(false);
+                    window.dispatchEvent(new CustomEvent("bxlack:open-cart"));
+                  }
+            }
+          />
+        </Suspense>
+      ) : null}
       <SizeChartModal
         open={openSizeChart}
         onClose={() => setOpenSizeChart(false)}
