@@ -3,16 +3,10 @@ import { motion, AnimatePresence } from "framer-motion";
 import { useState, useRef, useEffect, useCallback, lazy, Suspense } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AppShell } from "@/components/AppShell";
-import {
-  fetchProductBySlug,
-  fetchProductStock,
-  fetchProducts,
-  toCardProduct,
-} from "@/lib/catalog";
+import { fetchProductBySlug, fetchProductStock, fetchProducts, toCardProduct } from "@/lib/catalog";
 import { SITE_URL, jsonLd, seo } from "@/lib/seo";
 import { SilkBackdrop } from "@/components/SilkBackdrop";
 import { Plus, Minus, Heart, ScanFace } from "lucide-react";
-import { useTryOnGarment } from "@/lib/tryon";
 import { useWishlist } from "@/lib/wishlist";
 import { SignInPrompt } from "@/components/SignInPrompt";
 import { useCart } from "@/lib/cart";
@@ -21,8 +15,10 @@ import { sizesFor } from "@/lib/sizing";
 import { findCategory, useCategories } from "@/lib/categories";
 import { ImageZoomModal } from "@/components/ImageZoomModal";
 
-// Camera try-on code (and its body tracker) loads only when a shopper opens it.
-const VirtualTryOn = lazy(() => import("@/components/VirtualTryOn").then((m) => ({ default: m.VirtualTryOn })));
+// The try-on modal loads only when a shopper opens it.
+const TryOnModal = lazy(() =>
+  import("@/components/TryOnModal").then((m) => ({ default: m.TryOnModal })),
+);
 
 export const Route = createFileRoute("/product/$id")({
   // Loaded only for the page's meta tags; a failed lookup falls back to generic tags.
@@ -40,9 +36,12 @@ export const Route = createFileRoute("/product/$id")({
     }
     const summary = product.description?.replace(/\s+/g, " ").trim();
     const url = `${SITE_URL}/product/${product.slug}`;
-    const images = [product.imageUrl, product.backImageUrl, product.cardImageUrl, ...product.galleryUrls].filter(
-      (u): u is string => !!u,
-    );
+    const images = [
+      product.imageUrl,
+      product.backImageUrl,
+      product.cardImageUrl,
+      ...product.galleryUrls,
+    ].filter((u): u is string => !!u);
     const meta = seo({
       title: `${product.name} — BXLACK`,
       description: summary
@@ -236,12 +235,15 @@ function ProductPage() {
     queryFn: () => fetchProductStock(rawProduct!.id),
     enabled: !!rawProduct,
   });
-  const tryOn = useTryOnGarment(rawProduct);
-  // Stable, so the try-on screen doesn't restart its camera on every re-render.
+  // The garment photo the try-on uses (the server looks up the same one by slug).
+  const tryOnImage = rawProduct?.imageUrl ?? null;
+  // Stable, so the modal's Esc listener isn't re-attached on every render.
   const closeTryOn = useCallback(() => setTryOnOpen(false), []);
 
   const { categories } = useCategories({ includeHidden: true });
-  const sizeType = rawProduct ? findCategory(categories, rawProduct.category)?.size_type : undefined;
+  const sizeType = rawProduct
+    ? findCategory(categories, rawProduct.category)?.size_type
+    : undefined;
   const sizes = sizesFor(id, sizeType);
   const sizesKey = sizes.join("|");
   // Default to M, or the only option for one-size pieces.
@@ -424,7 +426,7 @@ function ProductPage() {
                 {wishlisted ? "Wishlisted" : "Add to Wishlist"}
               </button>
 
-              {tryOn ? (
+              {tryOnImage ? (
                 <button
                   onClick={() => setTryOnOpen(true)}
                   data-cursor="Try"
@@ -441,11 +443,12 @@ function ProductPage() {
         <div className="h-20 md:hidden" />
       </section>
       <SignInPrompt open={signInOpen} onClose={() => setSignInOpen(false)} />
-      {tryOn && tryOnOpen ? (
+      {tryOnImage && tryOnOpen ? (
         <Suspense fallback={null}>
-          <VirtualTryOn
-            garment={tryOn}
+          <TryOnModal
+            productSlug={id}
             productName={product.name}
+            productImage={tryOnImage}
             onClose={closeTryOn}
             addLabel={
               stock[size] !== undefined && stock[size] <= 0 ? undefined : `Add to cart · ${size}`
