@@ -12,7 +12,6 @@ import {
   Package,
   PersonStanding,
   Rocket,
-  ScanFace,
   Search,
   Settings,
   Shirt,
@@ -39,7 +38,6 @@ export type NavKey =
   | "whatsapp"
   | "instagram"
   | "looks"
-  | "tryon"
   | "launch"
   | "team";
 
@@ -91,7 +89,6 @@ const NAV_PERMISSION: Record<NavKey, Permission | "admin"> = {
   whatsapp: "content",
   instagram: "content",
   looks: "content",
-  tryon: "content",
   launch: "content",
   team: "admin",
 };
@@ -116,7 +113,6 @@ const NAV_ORDER: NavKey[] = [
   "whatsapp",
   "instagram",
   "looks",
-  "tryon",
   "launch",
   "team",
 ];
@@ -143,7 +139,6 @@ const STORE_NAV: NavItem[] = [
   { key: "whatsapp", label: "WhatsApp", icon: MessageCircle },
   { key: "instagram", label: "Instagram", icon: Instagram },
   { key: "looks", label: "Looks", icon: PersonStanding },
-  { key: "tryon", label: "Try-on", icon: ScanFace },
   { key: "launch", label: "Launch", icon: Rocket },
 ];
 

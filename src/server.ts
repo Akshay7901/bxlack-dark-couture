@@ -46,14 +46,13 @@ function isH3SwallowedErrorBody(body: string): boolean {
 
 // Browser hardening on every page and server response: no framing by other
 // sites (clickjacking), no MIME sniffing, no full URLs leaked to other sites,
-// and no mic/location access. The camera is allowed for this site only, for
-// the product page's virtual try-on (the browser still asks the shopper first).
+// and no camera/mic/location access.
 const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy": "frame-ancestors 'self'",
   "X-Frame-Options": "SAMEORIGIN",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "strict-origin-when-cross-origin",
-  "Permissions-Policy": "camera=(self), microphone=(), geolocation=(), payment=(self)",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(self)",
 };
 
 // Studio and sign-in pages: never indexed, never stored by browsers or proxies.
